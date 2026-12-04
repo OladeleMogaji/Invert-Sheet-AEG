@@ -1,7 +1,7 @@
 /* AEG Invert Sheet — offline field app. All data lives on the device (IndexedDB). */
 (() => {
 "use strict";
-const APP_VERSION="2.9.0";
+const APP_VERSION="2.9.1";
 const STRUCTS=[["Catch Basin","306"],["Standard Inlet","339"],["Storm Sewer MH","338"],["Sanitary Sewer MH","337"],["Valve Vault","346"],["Outlet Control Struct","351"],["Manhole","351"],["Cleanout","383"],["Handhole","274"],["Vault (gas/elec/tele)","345"],["Other",""]];
 const LIDS=["Closed","Open","Beehive","Bolted"];
 const SHAPES=["Round","Rectangle","Square"];
@@ -61,9 +61,38 @@ const isAdmin=()=>!!(cloud.on&&cloud.session&&cloud.me&&cloud.me.role==="admin")
 const canApprove=()=>!!(cloud.on&&cloud.session&&cloud.me&&["supervisor","admin"].includes(cloud.me.role));
 const isLocked=s=>false; // sign-off no longer locks a sheet
 
+/* Every change remembers WHEN each field changed (s.fieldAt), each pipe direction on its own ("pipes.N").
+   When two devices' copies meet, the newest value of each field wins, so a corrected rim can't be
+   undone by another device that still had the old sheet and only changed, say, a comment. */
+const META_KEYS=new Set(["id","updatedAt","updatedByName","createdAt","createdByName","syncedAt","pushAgain","exportedAt","fieldAt"]);
+function stampFields(s,patch,t){
+  const fa=Object.assign({},s.fieldAt);
+  for(const k of Object.keys(patch)){
+    if(META_KEYS.has(k))continue;
+    if(k==="pipes"){const a=s.pipes||{},b=patch.pipes||{};
+      for(const d of new Set([...Object.keys(a),...Object.keys(b)]))if(JSON.stringify(a[d])!==JSON.stringify(b[d]))fa["pipes."+d]=t}
+    else if(JSON.stringify(s[k])!==JSON.stringify(patch[k]))fa[k]=t;
+  }
+  s.fieldAt=fa;
+}
+function mergeSheets(L,R){ // L = this device's copy (with unsent changes), R = the copy on the server
+  const out=JSON.parse(JSON.stringify(R)),lf=L.fieldAt||{},rf=R.fieldAt||{},fa=Object.assign({},rf);
+  for(const k of Object.keys(lf)){
+    if(!(lf[k]>(rf[k]||"")))continue;
+    if(k.startsWith("pipes.")){const d=k.slice(6);out.pipes=Object.assign({},out.pipes);if(L.pipes&&L.pipes[d])out.pipes[d]=JSON.parse(JSON.stringify(L.pipes[d]));else delete out.pipes[d]}
+    else if(k==="photos"){const mine=JSON.parse(JSON.stringify(L.photos||[]));const have=new Set(mine.map(p=>p.key));
+      for(const p of (R.photos||[]))if(!have.has(p.key)&&(p.takenAt||"")>(L.syncedAt||""))mine.push(p); // added on the other device since this one last synced
+      out.photos=mine}
+    else out[k]=L[k]===undefined?null:JSON.parse(JSON.stringify(L[k]));
+    fa[k]=lf[k];
+  }
+  out.fieldAt=fa;out.id=L.id;
+  return out;
+}
 function update(id,patch,{now=false}={}){
   const s=sheets[id];if(!s)return;
-  Object.assign(s,patch,{updatedAt:new Date().toISOString()});
+  const t=new Date().toISOString();stampFields(s,patch,t);
+  Object.assign(s,patch,{updatedAt:t});
   if(cloud.me){s.updatedByName=cloud.me.full_name||cloud.me.email;if(!s.createdByName)s.createdByName=s.updatedByName}
   setSaved("Saving…");syncSoon();
   clearTimeout(saveTimers.get(id));
@@ -1051,6 +1080,13 @@ async function syncNow({manual=false}={}){
       }
       if(isSynced(s))continue;
       if(cloud.me&&!s.createdByName){s.createdByName=cloud.me.full_name||cloud.me.email;if(!s.updatedByName)s.updatedByName=s.createdByName}
+      // Someone else changed this sheet since this device last synced it: merge field by field before sending
+      {const {data:cur,error:ce}=await cloud.sb.from("sheets").select("data,updated_at,deleted").eq("id",s.id).limit(1);
+        if(ce)throw ce;const c=cur&&cur[0];
+        if(c&&!c.deleted&&c.data&&new Date(c.updated_at).getTime()!==new Date(s.syncedAt||0).getTime()){
+          const m=mergeSheets(s,c.data);m.updatedAt=new Date(Math.max(Date.now(),new Date(c.updated_at).getTime()+1,new Date(s.updatedAt).getTime())).toISOString();
+          m.updatedByName=s.updatedByName;m.syncedAt=c.updated_at;await adoptRemote(m);}
+      }
       const {data,error}=await cloud.sb.rpc("push_sheet",{p_id:s.id,p_data:stripLocal(s),p_updated_at:s.updatedAt,p_deleted:false});
       if(error)throw error;
       const row=Array.isArray(data)?data[0]:data;
@@ -1073,7 +1109,11 @@ async function syncNow({manual=false}={}){
           if(loc&&rt>=new Date(loc.updatedAt).getTime()){for(const p of (loc.photos||[]))dbDelPhoto(p.key).catch(()=>{});delete sheets[row.id];await dbDelSheet(row.id).catch(()=>{});pulled++}
           continue;
         }
-        if(!loc||rt>new Date(loc.updatedAt).getTime()){
+        if(loc&&!isSynced(loc)&&loc.fieldAt&&rt>new Date(loc.updatedAt).getTime()){
+          // this device has unsent changes AND someone else saved: keep the newest value of each field, send the result
+          const m=mergeSheets(loc,row.data);m.updatedAt=new Date(Math.max(Date.now(),rt+1)).toISOString();m.updatedByName=loc.updatedByName;m.syncedAt=row.updated_at;
+          await adoptRemote(m);pulled++;syncSoon(500);
+        }else if(!loc||rt>new Date(loc.updatedAt).getTime()){
           const r=Object.assign({},row.data,{id:row.id});r.syncedAt=r.updatedAt;
           await adoptRemote(r);pulled++;
         }else if(loc&&rt===new Date(loc.updatedAt).getTime()&&!loc.syncedAt){loc.syncedAt=loc.updatedAt;await saveQuiet(loc)}
